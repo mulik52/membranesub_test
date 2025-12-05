@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+
+# Data and Outputs
+*.mrc
+*.rec
+*.alog
+*.mrcs
+*.star
+*.json
+!eman2settings.json
+
+# OS
+.DS_Store
