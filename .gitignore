@@ -11,6 +11,7 @@ __pycache__/
 *.mrcs
 *.star
 *.json
+*.png
 !eman2settings.json
 
 # OS

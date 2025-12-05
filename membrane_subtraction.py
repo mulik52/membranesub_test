@@ -59,17 +59,23 @@ def process_membrane_subtraction(input_path, mask_path, output_path, bins=40, st
         masked_pixels = device_data[binary_mask]
         
         # 3. Compute Histogram
-        # We need bin edges. 
-        # range=(min, max) is good, or auto.
-        # Let's use the min/max of the masked region.
-        p_min = float(xp.min(masked_pixels))
-        p_max = float(xp.max(masked_pixels))
+        # User requested: Exclude top/bottom 1% of pixels from bin definitions (outliers).
+        # These outliers will be assigned to the first/last bins.
+
+        p_min_real = float(xp.min(masked_pixels))
+        p_max_real = float(xp.max(masked_pixels))
         
-        log(f"Computing histogram with {bins} bins for value range [{p_min:.4f}, {p_max:.4f}]")
+        # Calculate 1st and 99th percentiles
+        p_1 = float(xp.percentile(masked_pixels, 1))
+        p_99 = float(xp.percentile(masked_pixels, 99))
         
-        # Compute histogram
-        # xp.histogram returns (hist_counts, bin_edges)
-        hist_counts, bin_edges = xp.histogram(masked_pixels, bins=bins, range=(p_min, p_max))
+        log(f"Pixel value range: [{p_min_real:.4f}, {p_max_real:.4f}]")
+        log(f"Histogram range (1%-99%): [{p_1:.4f}, {p_99:.4f}]")
+        
+        # Compute histogram using the percentile range
+        # Values outside this range will not be counted in 'hist_counts' returned by histogram
+        # but we handle them in digitize.
+        hist_counts, bin_edges = xp.histogram(masked_pixels, bins=bins, range=(p_1, p_99))
         
         # We need the MEAN value for each bin.
         # The standard histogram gives counts. To get mean, we can sum values in each bin and divide by count.
@@ -77,35 +83,27 @@ def process_membrane_subtraction(input_path, mask_path, output_path, bins=40, st
         
         # Identify which bin each pixel belongs to
         # bin_edges has length bins+1.
-        # digitize returns indices 1..bins (0 for < min, bins+1 for > max)
-        # constrained to 1..bins because we used min/max
+        # digitize returns indices:
+        # 0: x < bin_edges[0]  (Bottom 1% outliers)
+        # 1..bins: Within range
+        # bins+1: x >= bin_edges[-1] (Top 1% outliers)
         
         log("Binning pixels...")
         pixel_bin_indices = xp.digitize(masked_pixels, bin_edges)
         
-        # Handle edge case where value == max, digitize might return bins+1 depending on right=False/True
-        # numpy.digitize: bins[i-1] <= x < bins[i] (default right=False)
-        # If x == p_max, it might fall into the last bin or next one.
-        # Let's clamp indices to be 0 to bins-1 for array lookup
-        
-        # Actually, simpler approach for "Mean of each bin":
-        # We calculate it once.
-        bin_means = xp.zeros(bins, dtype=xp.float32)
-        
-        # This loop might be slow if done in python, but bins is small (40).
-        # But we need sum of pixels in each bin.
-        
-        # To make it fully vectorized/fast without python loops over pixels:
-        # We can use bincount to sum values and counts.
-        # pixel_bin_indices will be our group ids.
-        # We need indices to be 0..bins-1
-        
-        # digitize returns 1 for range [bins[0], bins[1]).
         # Shift by -1 to get 0-indexed.
+        # 0 -> -1 (Underflow)
+        # 1 -> 0 (First bin)
+        # bins -> bins-1 (Last bin)
+        # bins+1 -> bins (Overflow)
         pixel_bin_indices_0 = pixel_bin_indices - 1
         
-        # Clip to ensure safety [0, bins-1]
+        # Clip to assign outliers to first and last bins
+        # Values < p_1 (index -1) become 0
+        # Values > p_99 (index bins) become bins-1
         pixel_bin_indices_0 = xp.clip(pixel_bin_indices_0, 0, bins - 1)
+        
+        bin_means = xp.zeros(bins, dtype=xp.float32)
         
         # Sum of weights (pixel values) per bin
         bin_sums = xp.bincount(pixel_bin_indices_0, weights=masked_pixels, minlength=bins)
@@ -122,7 +120,24 @@ def process_membrane_subtraction(input_path, mask_path, output_path, bins=40, st
         
         global_mean = float(xp.mean(device_data))
         log(f"Global image mean: {global_mean:.4f}")
+
+        # Calculate standard deviation per bin for plotting
+        # We need to iterate or use advanced vectorization. For 40 bins, a loop is fine.
+        bin_stds = xp.zeros(bins, dtype=xp.float32)
         
+        # We need to compute std dev. 
+        # Since we already have indices, let's just do it.
+        # Note: cupy/numpy handling
+        log("Computing bin statistics...")
+        for b in range(bins):
+            # indices are 0..bins-1
+            mask_b = (pixel_bin_indices_0 == b)
+            if xp.any(mask_b):
+                bin_pixels = masked_pixels[mask_b]
+                bin_stds[b] = xp.std(bin_pixels)
+            else:
+                bin_stds[b] = 0.0
+
         # Calculate the correction value for each bin
         # We want: NewPixel = Pixel - (BinMean - GlobalMean) * Strength
         # So correction = (BinMean - GlobalMean) * Strength
@@ -142,14 +157,91 @@ def process_membrane_subtraction(input_path, mask_path, output_path, bins=40, st
     # 5. Save output
     if xp != np:
         final_data = device_data.get() # Pull from GPU
+        final_means = bin_means.get()
+        final_stds = bin_stds.get()
+        final_edges = bin_edges.get()
     else:
         final_data = device_data
+        final_means = bin_means
+        final_stds = bin_stds
+        final_edges = bin_edges
         
     log(f"Saving output to: {output_path}")
     with mrcfile.new(output_path, overwrite=True) as mrc:
         mrc.set_data(final_data)
         # Preserve voxel size
         mrc.voxel_size = voxel_size
+
+    # 6. Plotting
+    try:
+        import matplotlib.pyplot as plt
+        
+        plot_path = os.path.splitext(output_path)[0] + "_plot.png"
+        log(f"Generating plot: {plot_path}")
+        
+        plt.figure(figsize=(10, 6))
+        
+        # Plot Histogram of masked pixels
+        # If we are on GPU, we need to pull masked_pixels to CPU for matplotlib hist if not using pre-computed
+        if xp != np:
+            pixels_for_plot = masked_pixels.get()
+        else:
+            pixels_for_plot = masked_pixels
+            
+        plt.hist(pixels_for_plot, bins=bins, range=(p_1, p_99), color='gray', alpha=0.5, label='Pixel Intensity Hist')
+        
+        # Overlay Bins and Stds
+        # We have bin edges. Center of bin is (edge[i] + edge[i+1])/2
+        bin_centers = (final_edges[:-1] + final_edges[1:]) / 2
+        
+        # Normalize means/stds to plot on top?
+        # Or just plot them on a secondary axis?
+        # Usually user wants to see the spread.
+        # Let's plot error bars at the mean locations?
+        # But wait, the histogram X axis is Intensity. Y axis is Count.
+        # Bin Mean Calculation: The "mean of the bin" should be very close to the geometric center of the bin if distribution is flat, 
+        # but standard deviation tells us about the width of the bin?
+        # Actually user asked for "standard deviations of pixels within each bin".
+        # If bins are small, std dev might be small (uniform distribution width).
+        # If bins are large, std dev approaches bin width.
+        
+        # Let's actally plot:
+        # X Axis = Bin Center Intensity
+        # Y Axis = Count
+        # And maybe show the Std Dev as a horizontal error bar on the bin?
+        
+        # Alternative interpretation: User wants to see the Mean Intensity vs Bin Index?
+        # "Histogram of pixel values... then split into 40 bins... then for each pixel subtract average value"
+        # The histogram bins are defined by Intensity.
+        # The "Mean value for that histogram bin" is basically the Bin Center Intensity (weighted by actual pixels).
+        
+        # Let's plot:
+        # 1. Histogram (Counts vs Intensity)
+        # 2. Vertical lines for Bin Means (which we used for subtraction) - they should align with X axis.
+        # 3. Horizontal bars for Std Dev around those Means?
+        
+        # Actually, let's keep it simple.
+        # Plot the histogram.
+        # Plot the Bin Means as points on the X axis, with error bars = Std Dev.
+        # To make them visible, we can plot them at an arbitrary Y height (e.g., half max count).
+        
+        counts, _ = np.histogram(pixels_for_plot, bins=bins, range=(p_1, p_99))
+        max_count = np.max(counts)
+        
+        plt.errorbar(final_means, [max_count/2]*bins, xerr=final_stds, fmt='o', color='red', label='Bin Mean ± StdDev', capsize=3)
+        plt.title("Masked Pixel Intensity Histogram & Bin Statistics")
+        plt.xlabel("Pixel Intensity")
+        plt.ylabel("Count")
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        
+        plt.savefig(plot_path)
+        plt.close()
+        
+    except ImportError:
+        log("Matplotlib not found. Skipping plot generation.")
+    except Exception as e:
+        log(f"Failed to generate plot: {e}")
 
     log("Done.")
 
