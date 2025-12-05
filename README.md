@@ -6,8 +6,11 @@ A Python toolset for subtracting membrane bilayer signals from CryoEM micrograph
 
 - **Histogram-based Subtraction**: Uses pixel intensity histograms from masked regions to determine subtraction values.
 - **Global Mean Centering**: Ensures subtracted regions match the global background intensity.
+- **Outlier Rejection**: Excludes top/bottom 1% of pixels from bin definitions to improve robustness.
+- **Edge Randomization Ramp**: Stochastic probability filter at mask edges to blend subtraction seamlessly.
+- **Intensity Probability Filter**: Probabilistic filter that preferentially subtracts darker pixels (likely membrane) over brighter signals.
 - **Batch Processing**: Automates processing of large datasets.
-- **GPU Acceleration**: Optional support for NVIDIA GPUs via `cupy`.
+- **GPU Acceleration**: Optional support for NVIDIA GPUs via `cupy` and `cupyx`.
 
 ## Installation
 
@@ -30,7 +33,9 @@ python membrane_subtraction.py \
     --mask mask.mrc \
     --output output.mrc \
     --bins 40 \
-    --strength 1.0
+    --strength 1.0 \
+    --ramp 10 \
+    --intensity-filter
 ```
 
 **Arguments:**
@@ -39,7 +44,9 @@ python membrane_subtraction.py \
 - `--output`, `-o`: Path to save output MRC.
 - `--bins`, `-b`: Number of histogram bins (default: 40).
 - `--strength`, `-s`: Subtraction strength factor 0.0-1.0 (default: 1.0).
-- `--gpu`: Enable GPU acceleration.
+- `--ramp`, `-r`: Width in pixels for edge stochastic filter. Linearly scales replacement probability from 0 (at edge) to 1 (at ramp distance).
+- `--intensity-filter`: Enable probability filter based on intensity bins (Bin 0/Dark = 100% prob, Bin N/Bright = 10% prob).
+- `--gpu`: Enable GPU acceleration (requires `cupy`).
 
 ### Batch Processing
 
@@ -61,15 +68,26 @@ python batch_process.py \
 
 ## Algorithm Details
 
-1. **Masking**: Identifies pixels falling within the provided binary mask.
-2. **Histogram**: Computes intensity histogram of masked pixels.
-3. **Binning**: Assigns each masked pixel to a bin and calculates the mean intensity of that bin.
-4. **Global Mean**: Calculates the mean intensity of the entire original image.
-5. **Subtraction**:
+1. **Masking & Outliers**: 
+   - Identifies pixels within the binary mask.
+   - Calculates 1st and 99th percentiles of intensity to define histogram range, assigning outliers to the nearest bin.
+2. **Histogram**: 
+   - Computes intensity histogram of masked pixels within valid range.
+3. **Binning**: 
+   - Assigns each masked pixel to a bin and calculates the mean intensity of that bin (`Mean_bin`).
+4. **Correction Calculation**:
    $$
-   P_{new} = P_{old} - (Mean_{bin} - Mean_{global}) \times Strength
+   Correction = (Mean_{bin} - Mean_{global}) \times Strength
    $$
-   This transformation shifts the membrane pixel values towards the global image mean.
+5. **Probabilistic Filtering** (Optional):
+   - **Intensity Filter**: Assigns retention probability $P_{int}$ linearly from 1.0 (darkest bin) to 0.1 (brightest bin).
+   - **Edge Ramp**: Assigns probability $P_{ramp}$ based on distance $d$ from mask edge: $P_{ramp} = \min(1, d / RampWidth)$.
+   - **Combination**: If both are active, $P_{ramp}$ overrides $P_{int}$ within the ramp region ($d \le RampWidth$).
+   - A random value $R \in [0,1]$ is generated for each pixel. Correction is applied if $R < P$.
+6. **Subtraction**:
+   $$
+   P_{new} = P_{old} - Correction
+   $$
 
 ## License
 

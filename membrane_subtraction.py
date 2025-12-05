@@ -1,4 +1,21 @@
 #!/usr/bin/env python3
+"""
+Membrane Bilayer Subtraction Tool
+
+This script subtracts membrane bilayer signals from CryoEM micrographs using a histogram-based
+intensity binning approach. It identifies membrane regions via a binary mask, calculates
+pixel intensity statistics, and applies a subtraction correction centered around the global image mean.
+
+Key Features:
+- Histogram-based binning with outlier rejection (1st-99th percentile).
+- Global mean centering to prevent dark artifacts.
+- GPU acceleration via CuPy/Cupyx.
+- Batch processing support.
+- Advanced filtering:
+    - Edge Ramp: Stochastic linear probability ramp at mask edges.
+    - Intensity Filter: Probabilistic retention based on pixel intensity (darker = kept).
+"""
+
 import argparse
 import sys
 import os
@@ -6,10 +23,24 @@ import time
 import numpy as np
 import mrcfile
 
+# Optional imports for plotting and GPU
+# matplotlib imported lazily
+# cupy/cupyx imported lazily
+
 def log(msg):
+    """Print a message with a prefix."""
     print(f"[MembraneSubtraction] {msg}")
 
 def get_compute_backend(use_gpu):
+    """
+    Selects the compute backend (numpy or cupy).
+    
+    Args:
+        use_gpu (bool): If True, attempts to import cupy.
+        
+    Returns:
+        module: numpy or cupy module.
+    """
     if use_gpu:
         try:
             import cupy as cp
@@ -22,7 +53,20 @@ def get_compute_backend(use_gpu):
         log("Using CPU backend (numpy).")
         return np
 
-def process_membrane_subtraction(input_path, mask_path, output_path, bins=40, strength=1.0, use_gpu=False):
+def process_membrane_subtraction(input_path, mask_path, output_path, bins=40, strength=1.0, ramp=0.0, intensity_filter=False, use_gpu=False):
+    """
+    Main processing function for membrane subtraction.
+    
+    Args:
+        input_path (str): Path to input MRC file.
+        mask_path (str): Path to binary mask MRC file.
+        output_path (str): Path to save processed MRC.
+        bins (int): Number of histogram bins for intensity analysis.
+        strength (float): Factor to scale the subtraction (0.0 - 1.0).
+        ramp (float): Width in pixels for stochastic edge probability ramp.
+        intensity_filter (bool): If True, applies probabilistic filter favoring dark pixels.
+        use_gpu (bool): If True, enables GPU acceleration.
+    """
     xp = get_compute_backend(use_gpu)
     
     # 1. Load Data
@@ -143,14 +187,142 @@ def process_membrane_subtraction(input_path, mask_path, output_path, bins=40, st
         # So correction = (BinMean - GlobalMean) * Strength
         
         if strength != 0:
-            log(f"Subtracting (BinMean - GlobalMean) with strength {strength}")
+            log(f"Preparing subtraction with strength {strength}")
             
             # Create a lookup array where index i -> correction value
             correction_table = (bin_means - global_mean) * strength
             
-            # Get correction for each pixel
+            # Get base correction for each pixel
             pixel_corrections = correction_table[pixel_bin_indices_0]
             
+            # --- Probability Filtering Logic ---
+            # We will calculate a keep_probability for each pixel.
+            # Default is 1.0
+            keep_probs = xp.ones(masked_pixels.shape, dtype=xp.float32)
+            
+            # Flag to check if we need to do any filtering
+            filtering_active = False
+
+            # 1. Intensity Probability Filter
+            if intensity_filter:
+                log("Applying intensity probability filter (1.0 -> 0.1)...")
+                filtering_active = True
+                
+                # Bin 0 -> Prob 1.0
+                # Bin N-1 -> Prob 0.1
+                # Linear interpolation
+                # Slope = (0.1 - 1.0) / (bins - 1)
+                # Prob = 1.0 + Index * Slope
+                if bins > 1:
+                    slope = (0.1 - 1.0) / (bins - 1)
+                    intensity_probs = 1.0 + (pixel_bin_indices_0.astype(xp.float32) * slope)
+                else:
+                    intensity_probs = xp.ones_like(keep_probs) * 1.0 # Fallback
+                
+                keep_probs = intensity_probs
+                
+            # 2. Edge Probability Ramp (Overrides Intensity inside ramp)
+            if ramp > 0:
+                log(f"Applying edge probability ramp of {ramp} pixels...")
+                filtering_active = True
+                
+                try:
+                    # 2a. Calculate Distance Transform
+                    # We need distances for every pixel in 'masked_pixels'.
+                    # This requires the 3D distance map.
+                    
+                    dist_map = None
+                    
+                    # GPU Path
+                    if xp != np:
+                        try:
+                            from cupyx.scipy.ndimage import distance_transform_edt
+                            dist_map = distance_transform_edt(binary_mask)
+                        except ImportError:
+                            pass # Fallback to CPU
+
+                    # CPU Path with Bounding Box
+                    if dist_map is None:
+                        from scipy.ndimage import distance_transform_edt
+                        
+                        if xp != np:
+                            full_mask = binary_mask.get()
+                        else:
+                            full_mask = binary_mask
+                        
+                        coords = np.argwhere(full_mask)
+                        if coords.size > 0:
+                            min_coords = coords.min(axis=0)
+                            max_coords = coords.max(axis=0) + 1
+                            
+                            # Pad to ensure boundary 0s are included
+                            pad = int(ramp) + 2
+                            slices = tuple(slice(max(0, c_min - 1), min(s, c_max + 2)) 
+                                         for c_min, c_max, s in zip(min_coords, max_coords, full_mask.shape))
+                            
+                            cropped_mask = full_mask[slices]
+                            cropped_dist = distance_transform_edt(cropped_mask)
+                            
+                            full_dist_map = np.zeros_like(full_mask, dtype=np.float32)
+                            full_dist_map[slices] = cropped_dist
+                            
+                            if xp != np:
+                                dist_map = xp.asarray(full_dist_map)
+                            else:
+                                dist_map = full_dist_map
+                        else:
+                            dist_map = xp.zeros_like(binary_mask, dtype=xp.float32)
+                    
+                    # 2b. Extract distances for masked pixels
+                    # We can use boolean indexing to extract 1D distances corresponding to masked_pixels
+                    pixel_dists = dist_map[binary_mask]
+                    
+                    # 2c. Calculate Ramp Probabilities
+                    # Prob = dist / ramp, clipped to 1.0
+                    ramp_probs = xp.clip(pixel_dists / ramp, 0.0, 1.0)
+                    
+                    # 2d. Apply Override Logic
+                    # Logic Breakdown:
+                    # - "Intensity Filter" sets a baseline probability (keep_probs) based on pixel value (Dark=1.0, Bright=0.1).
+                    # - "Ramp Filter" defines a transition zone near the mask edge.
+                    # - Requirement: "for pixels within the ramp, ramp flag will override."
+                    #
+                    # Implementation:
+                    # - in_ramp_mask identifies pixels within distance 'ramp' from the edge.
+                    # - For these pixels, we enforce the ramp probability (0.0 at edge -> 1.0 at ramp distance).
+                    # - Outside the ramp, we respect the Intensity Filter (if active) or default (1.0).
+                    
+                    in_ramp_mask = pixel_dists <= ramp
+                    
+                    # Vectorized override:
+                    # Where in_ramp_mask is True, replace keep_probs with ramp_probs.
+                    keep_probs[in_ramp_mask] = ramp_probs[in_ramp_mask]
+
+                except ImportError:
+                    log("Warning: scipy not found. Skipping ramp filter.")
+                except Exception as e:
+                    log(f"Error computing ramp: {e}. Skipping.")
+
+            # --- Apply Filtering ---
+            if filtering_active:
+                # Generate random numbers for each pixel
+                if xp != np:
+                    random_vals = xp.random.random_sample(keep_probs.shape, dtype=xp.float32)
+                else:
+                    rng = np.random.default_rng()
+                    random_vals = rng.random(keep_probs.shape, dtype=np.float32)
+                
+                # Keep if Random < Probability
+                keep_mask = random_vals < keep_probs
+                
+                # Update corrections: Zero out those we don't keep
+                # We do this by multiplying corrections by the boolean mask (or setting to 0)
+                pixel_corrections[~keep_mask] = 0.0
+                
+                n_kept = int(xp.sum(keep_mask))
+                n_total = keep_probs.size
+                log(f"Probabilistic filter kept {n_kept} / {n_total} pixels ({(n_kept/n_total)*100:.1f}%)")
+
             # Apply subtraction
             device_data[binary_mask] -= pixel_corrections
             
@@ -252,6 +424,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", "-o", required=True, help="Output MRC file")
     parser.add_argument("--bins", "-b", type=int, default=40, help="Number of histogram bins (default: 40)")
     parser.add_argument("--strength", "-s", type=float, default=1.0, help="Subtraction strength 0.0-1.0 (default: 1.0)")
+    parser.add_argument("--ramp", "-r", type=float, default=0.0, help="Ramp width in pixels for edge probability filter (default: 0 = off)")
+    parser.add_argument("--intensity-filter", action="store_true", help="Apply probability filter based on intensity bins (1.0 low -> 0.1 high)")
     parser.add_argument("--gpu", action="store_true", help="Use GPU (cupy) if available")
 
     args = parser.parse_args()
@@ -262,5 +436,7 @@ if __name__ == "__main__":
         args.output,
         bins=args.bins,
         strength=args.strength,
+        ramp=args.ramp,
+        intensity_filter=args.intensity_filter,
         use_gpu=args.gpu
     )
